@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var healthCheckRunning = false
     @Volatile private var consecutiveFailures = 0
     private var isRestarting = false
+    private var restartRequired = false
 
     private data class TabInfo(
         val webView: WebView,
@@ -130,6 +131,12 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
         loadSavedTabState()
         appDir = filesDir
+        val svcIntent = Intent(this, StepServerService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svcIntent)
+        } else {
+            startService(svcIntent)
+        }
         startServer()
     }
 
@@ -165,19 +172,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun retry() {
+        if (restartRequired) {
+            finishAffinity()
+            android.os.Process.killProcess(android.os.Process.myPid())
+            return
+        }
         startServer()
     }
 
     private fun waitForServer() {
         serverPollThread = Thread {
             var retries = 0
-            while (retries < 60 && !Thread.currentThread().isInterrupted) {
+            while (retries < 180 && !Thread.currentThread().isInterrupted) {
                 var conn: HttpURLConnection? = null
                 try {
                     val url = URL("http://127.0.0.1:${ServerState.port}/")
                     conn = url.openConnection() as HttpURLConnection
-                    conn.connectTimeout = 500
-                    conn.readTimeout = 500
+                    conn.connectTimeout = 2000
+                    conn.readTimeout = 2000
                     conn.connect()
                     if (conn.responseCode == 200) {
                         runOnUiThread { onServerReady() }
@@ -194,6 +206,8 @@ class MainActivity : AppCompatActivity() {
                     break
                 }
                 retries++
+                if (retries % 10 == 0) diagnosticLog("Poll attempt $retries/180, serverThread alive=${serverThread?.isAlive}")
+                if (retries >= 5 && serverThread?.isAlive != true && !ServerState.jvmStarted) break
             }
             if (!Thread.currentThread().isInterrupted) {
                 runOnUiThread { onServerFailed() }
@@ -264,8 +278,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateServerNotification(text: String) {
+        StepServerService.updateNotification(this, text)
+    }
+
     private fun onServerReady() {
         if (isFinishing || isDestroyed) return
+        updateServerNotification(getString(R.string.server_running))
         loadingSpinner.visibility = View.GONE
         loadingText.visibility = View.GONE
         retryButton.visibility = View.GONE
@@ -295,74 +314,103 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onServerFailed() {
+        if (isFinishing || isDestroyed) return
         stopHealthCheck()
         serverFailed = true
+        updateServerNotification(getString(R.string.server_failed))
         loadingSpinner.visibility = View.GONE
         loadingText.text = getString(R.string.server_failed)
+        retryButton.setText(if (restartRequired) R.string.restart_app else R.string.retry)
         retryButton.visibility = View.VISIBLE
     }
 
+    private fun diagnosticLog(msg: String) {
+        Log.i(TAG, msg)
+    }
+
     private fun setupAndStartServer() {
-        var retries = 0
-        while (retries < MAX_RETRIES) {
-            val stepDir = File(appDir, "step")
-            val jreDir = File(appDir, "jre")
+        diagnosticLog("=== setupAndStartServer started ===")
+        val stepDir = File(appDir, "step")
+        val jreDir = File(appDir, "jre")
+        diagnosticLog("appDir=$appDir")
+        diagnosticLog("stepDir exists=${stepDir.exists()}, jreDir exists=${jreDir.exists()}")
 
-            if (needExtraction(appDir)) {
-                try {
-                    extractAssets(appDir)
-                    markExtractionComplete(appDir)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Extraction failed", e)
-                    return
-                }
-            }
-
-            val classpath = buildClasspath(stepDir)
-            val webappDir = File(stepDir, "step-web")
-
-            ServerState.port = serverPort
-
-            if (!JVMStub.ensureLoaded()) {
-                Log.e(TAG, "Failed to load native library")
-                return
-            }
-
-            ServerState.jvmStarted = true
-            updateProgress(92, R.string.starting_server)
-
-            Log.i(TAG, "Starting JVM...")
-            var ret = -1
+        if (needExtraction(appDir)) {
+            diagnosticLog("Extraction needed, starting...")
             try {
-                ret = JVMStub.startServer(
-                    jreDir = jreDir.absolutePath,
-                    classPath = classpath,
-                    warPath = webappDir.absolutePath,
-                    port = serverPort
-                )
+                extractAssets(appDir)
+                markExtractionComplete(appDir)
+                diagnosticLog("Extraction completed successfully")
             } catch (e: Exception) {
-                Log.e(TAG, "JVM start threw", e)
-                ServerState.jvmStarted = false
+                Log.e(TAG, "Extraction failed", e)
+                diagnosticLog("EXTRACTION FAILED: ${e.javaClass.simpleName}: ${e.message}")
                 return
             }
-
-            if (ret == 0) {
-                Log.i(TAG, "JVM exited normally")
-                ServerState.jvmStarted = false
-                return
-            }
-            Log.e(TAG, "JVM exited with error: $ret (attempt ${retries + 1})")
-            retries++
-            if (retries < MAX_RETRIES) Thread.sleep(1000)
+        } else {
+            diagnosticLog("Extraction not needed (marker exists)")
         }
+
+        val jreAbi = detectJreAbi()
+        diagnosticLog("Detected ABI: $jreAbi")
+        val jreLibjvm = File(jreDir, "lib/server/libjvm.so")
+        diagnosticLog("libjvm.so exists=${jreLibjvm.exists()}, size=${if (jreLibjvm.exists()) jreLibjvm.length() else 0}")
+
+        val classpath = buildClasspath(stepDir)
+        val cpJars = classpath.split(":").filter { it.isNotBlank() }
+        diagnosticLog("Classpath jars: ${cpJars.size} entries, total length=${classpath.length}")
+        cpJars.forEach { diagnosticLog("  CP: $it") }
+        if (classpath.isEmpty()) diagnosticLog("WARNING: Empty classpath!")
+        val webappDir = File(stepDir, "step-web")
+        diagnosticLog("webappDir exists=${webappDir.exists()}")
+
+        ServerState.port = serverPort
+
+        if (!JVMStub.ensureLoaded()) {
+            Log.e(TAG, "Failed to load native library")
+            diagnosticLog("FAILED TO LOAD NATIVE LIBRARY (step_jvm_stub.so)")
+            diagnosticLog("Build.SUPPORTED_ABIS=${Build.SUPPORTED_ABIS.toList()}")
+            return
+        }
+        diagnosticLog("Native library loaded OK")
+
+        ServerState.jvmStarted = true
+        updateProgress(92, R.string.starting_server)
+
+        Log.i(TAG, "Starting JVM...")
+        diagnosticLog("Calling JVMStub.startServer...")
+
+        var ret = -1
+        try {
+            ret = JVMStub.startServer(
+                jreDir = jreDir.absolutePath,
+                classPath = classpath,
+                warPath = webappDir.absolutePath,
+                port = serverPort
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "JVM start threw", e)
+            diagnosticLog("JVM THREW EXCEPTION: ${e.javaClass.simpleName}: ${e.message}")
+            ServerState.jvmStarted = false
+            return
+        }
+
         ServerState.jvmStarted = false
+        diagnosticLog("JVMStub.startServer returned: $ret")
+        if (ret == -7) restartRequired = true
+        if (ret == 0) {
+            Log.i(TAG, "JVM exited normally")
+        } else {
+            Log.e(TAG, "JVM exited with error: $ret")
+            diagnosticLog("JVM EXITED WITH ERROR CODE: $ret")
+        }
     }
 
     private fun buildClasspath(stepDir: File): String {
-        return stepDir.listFiles { f -> f.name.endsWith(".jar") }
-            ?.sortedBy { it.name }
-            ?.joinToString(":") { it.absolutePath }
-            ?: ""
+        val jars = mutableListOf<File>()
+        stepDir.listFiles { f -> f.isFile && f.name.endsWith(".jar") }?.let { jars.addAll(it) }
+        File(stepDir, "lib").listFiles { f -> f.isFile && f.name.endsWith(".jar") }?.let { jars.addAll(it) }
+        return jars.sortedBy { it.absolutePath }
+            .joinToString(":") { it.absolutePath }
     }
 
     private fun detectJreAbi(): String {
@@ -380,7 +428,20 @@ class MainActivity : AppCompatActivity() {
     private fun extractAssets(appDir: File) {
         Log.i(TAG, "Extracting assets (first launch)...")
         val jreDir = File(appDir, "jre")
+        val stepDir = File(appDir, "step")
         val jreAbi = detectJreAbi()
+
+        // Clear previous extraction so files removed or renamed upstream do not linger on upgrade
+        deleteRecursively(File(appDir, ".extraction-complete"))
+        deleteRecursively(File(appDir, ".app-version"))
+        deleteRecursively(jreDir)
+        deleteRecursively(stepDir)
+        deleteRecursively(File(appDir, ".jsword"))
+        deleteRecursively(File(appDir, ".sword"))
+        deleteRecursively(File(appDir, "step-jvm-crash.log"))
+        deleteRecursively(File(appDir, "step_crash.log"))
+        deleteRecursively(File(appDir, "step-error.log"))
+        deleteRecursively(File(appDir, "step-crash-native.log"))
 
         updateProgress(5, R.string.extracting_jre)
         val apkPath = packageManager.getApplicationInfo(packageName, 0).sourceDir
@@ -406,7 +467,7 @@ class MainActivity : AppCompatActivity() {
         TarExtractor.extractFromApk(apkPath, "assets/step.targz", appDir)
 
         updateProgress(82, R.string.setting_up_modules)
-        linkJswordData(appDir, File(appDir, "step"))
+        linkJswordData(appDir, stepDir)
 
         Log.i(TAG, "Extraction complete (ABI: $jreAbi)")
     }
@@ -420,15 +481,19 @@ class MainActivity : AppCompatActivity() {
         try {
             val useSymlinks = try {
                 val test = File(jswordHome, ".symtest")
+                deleteRecursively(test)
                 java.nio.file.Files.createSymbolicLink(test.toPath(), jswordHome.toPath())
                 java.nio.file.Files.delete(test.toPath())
                 true
             } catch (_: Exception) { false }
 
             linkOrCopy("modules", File(swordHome, "modules"), File(jswordHome, "modules"), useSymlinks)
+            linkOrCopy("lucene/Sword", File(jswordSource, "lucene/Sword"), File(jswordHome, "lucene/Sword"), useSymlinks)
+            linkOrCopy("step", File(jswordSource, "step"), File(jswordHome, "step"), useSymlinks)
 
             val modsDest = File(jswordHome, "mods.d")
             val modsSource = File(swordHome, "mods.d")
+            deleteRecursively(modsDest)
             if (modsSource.exists()) {
                 modsDest.mkdirs()
                 modsSource.listFiles { f -> f.name.endsWith(".conf") }?.forEach { conf ->
@@ -436,22 +501,38 @@ class MainActivity : AppCompatActivity() {
                 }
                 Log.i(TAG, "Copied mods.d to jsword")
             }
-
-            linkOrCopy("lucene/Sword", File(jswordSource, "lucene/Sword"), File(jswordHome, "lucene/Sword"), useSymlinks)
-            linkOrCopy("step/entities", File(jswordSource, "step/entities"), File(jswordHome, "step/entities"), useSymlinks)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to link jsword data", e)
         }
     }
 
+    private fun deleteRecursively(file: File) {
+        val path = file.toPath()
+        if (!java.nio.file.Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        if (java.nio.file.Files.isSymbolicLink(path) || !file.isDirectory) {
+            java.nio.file.Files.delete(path)
+            return
+        }
+        file.listFiles()?.forEach { deleteRecursively(it) }
+        java.nio.file.Files.delete(path)
+    }
+
     private fun linkOrCopy(label: String, source: File, dest: File, useSymlinks: Boolean) {
         if (!source.exists()) return
         dest.parentFile?.mkdirs()
-        if (useSymlinks)
-            java.nio.file.Files.createSymbolicLink(dest.toPath(), source.toPath().toAbsolutePath())
-        else
-            source.copyRecursively(dest)
-        Log.i(TAG, if (useSymlinks) "Linked $label to jsword" else "Copied $label to jsword")
+        deleteRecursively(dest)
+        if (useSymlinks) {
+            try {
+                java.nio.file.Files.createSymbolicLink(dest.toPath(), source.toPath().toAbsolutePath())
+                Log.i(TAG, "Linked $label to jsword")
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Symlink failed for $label, copying instead", e)
+                deleteRecursively(dest)
+            }
+        }
+        source.copyRecursively(dest, overwrite = true)
+        Log.i(TAG, "Copied $label to jsword")
     }
 
     private fun needExtraction(appDir: File): Boolean {
@@ -463,11 +544,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getAppVersionCode(): Long {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0)).longVersionCode
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
         } else {
             @Suppress("DEPRECATION")
-            packageManager.getPackageInfo(packageName, 0).longVersionCode
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
         }
     }
 
@@ -562,7 +649,7 @@ class MainActivity : AppCompatActivity() {
             domStorageEnabled = true
             builtInZoomControls = true
             displayZoomControls = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                 WebView.setWebContentsDebuggingEnabled(true)
             }
         }
@@ -1082,7 +1169,6 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "STEP"
         private const val FILE_CHOOSER_REQUEST_CODE = 1001
-        private const val MAX_RETRIES = 2
         private const val serverPort = 8989
         private const val FETCH_TIMEOUT_JS = """(function(){
   var o=window.fetch;

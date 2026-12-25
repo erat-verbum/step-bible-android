@@ -162,9 +162,11 @@ Releases are automated via GitHub Actions. Pushing a tag matching `[0-9]+.[0-9]+
 STEP_MAJOR.STEP_MINOR.STEP_PATCH.ANDROID_PATCH
 ```
 
-Example: `26.5.2.1` means STEP version 26.5.2, Android release 1.
+Example: `26.9.3.1` means STEP version 26.9.3, Android release 1.
 
 The first three numbers determine which STEP `.deb` is downloaded from `dev.stepbible.org`. The fourth number is the Android app release iteration.
+
+**Important:** Update `appVersionName` in `app/build.gradle.kts` for every release. CI validates that `appVersionName` matches the tag. `versionCode` is derived from `appVersionName` (`MAJOR*1_000_000 + MINOR*10_000 + PATCH*100 + ANDROID_PATCH`), so each release gets a higher `versionCode` and the app re-extracts bundled STEP assets on upgrade.
 
 ### How to release
 
@@ -176,9 +178,11 @@ git status  # should be clean
 git push origin main
 
 # 3. Tag the release (using the current STEP version)
-git tag 26.5.2.1
-git push origin 26.5.2.1
+git tag 26.9.3.1
+git push origin 26.9.3.1
 ```
+
+`build.sh` invalidates cached extraction when the upstream STEP version, build script, JRE version, or bootstrap sources change, and CI includes the STEP version in its build-cache key.
 
 The CI workflow will:
 1. Download the specified STEP `.deb` version
@@ -202,4 +206,4 @@ export KEY_PASSWORD=...
 ./build.sh build release
 ```
 
-Produces per-architecture APKs in `app/build/outputs/apk/release/`. Without signing env vars, it falls back to the debug keystore.
+Produces per-architecture APKs in `app/build/outputs/apk/release/`. Signing requires the `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` environment variables; without them Gradle produces unsigned release APKs.

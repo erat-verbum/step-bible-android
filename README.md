@@ -6,7 +6,7 @@
 [![Target](https://img.shields.io/badge/targetSdk-34-8A2BE2.svg)](app/build.gradle.kts)
 [![Kotlin](https://img.shields.io/badge/kotlin-1.9-7F52FF.svg)](app/build.gradle.kts)
 
-Native Android wrapper for [STEP Bible](https://www.stepbible.org/) — embeds the full STEP Bible server (Jetty + JVM) inside the app and renders it through a tabbed WebView UI.
+Native Android wrapper for [STEP Bible](https://www.stepbible.org/) — embeds the full STEP Bible server (Tomcat + JVM) inside the app and renders it through a tabbed WebView UI.
 
 <p align="center">
   <img src="docs/screenshots/main-view.png" alt="Main view" width="200"/>
@@ -32,13 +32,13 @@ Native Android wrapper for [STEP Bible](https://www.stepbible.org/) — embeds t
 ## Requirements
 
 - **Android 8.0+** (API 26, minSdk) — Android 14 (API 34, targetSdk)
-- **~250 MB** free storage for the bundled JRE and STEP Bible data (extracted on first launch)
-- **Internet** only for initial downloads — the app works fully offline after setup
-- **Permissions:** `INTERNET` (local server communication)
+- **~1 GB** free storage for the APK, bundled JRE, and STEP Bible data (extracted on first launch)
+- **Internet** is only needed for external links; STEP Bible data is bundled in the APK and extracted on first launch
+- **Permissions:** `INTERNET` (local server communication), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` (keep the local server alive while running)
 
 ## Features
 
-- **Embedded STEP Bible server** — Bundles the STEP Bible Jetty server via JNI + JVM; works offline after initial setup
+- **Embedded STEP Bible server** — Bundles the STEP Bible Tomcat server via JNI + JVM; works fully offline
 - **Tabbed browsing** — Open multiple passages simultaneously with a desktop-style tab bar
 - **Tab overview** — Grid view of all open tabs with live WebView thumbnails
 - **Share-to-lookup** — Select any Bible reference from another app and open it directly in STEP via "Look up in ESV" or "Look up in ESV, SBLG, THOT" share targets
@@ -55,9 +55,9 @@ Native Android wrapper for [STEP Bible](https://www.stepbible.org/) — embeds t
 | Language | Kotlin + C (JNI stub) |
 | UI | Android Views, WebView, Material Components |
 | Build | Gradle Kotlin DSL, CMake (native) |
-| Server | Embedded Jetty inside JVM 17 (PojavLauncher JRE) |
+| Server | Embedded Tomcat 8.5 inside JVM 17 (PojavLauncher JRE) |
 | JavaScript | Kotlin `@JavascriptInterface` bridge |
-| Minification | R8 / ProGuard |
+| Minification | Disabled (`isMinifyEnabled = false` in `app/build.gradle.kts`) |
 | Native libs | CMake + NDK 27 |
 
 ## Architecture
@@ -72,12 +72,12 @@ Native Android wrapper for [STEP Bible](https://www.stepbible.org/) — embeds t
 │  ├────────────────────────────────┤  │
 │  │  JVM (PojavLauncher JRE 17)    │  │
 │  ├────────────────────────────────┤  │
-│  │  Jetty Server (STEP Bible)     │  │
+│  │  Tomcat Server (STEP Bible)    │  │
 │  └────────────────────────────────┘  │
 └──────────────────────────────────────┘
 ```
 
-The C JNI stub (`app/src/main/jni/step_jvm_stub.c`) loads `libjvm.so` from the bundled JRE, creates a JVM instance, and starts the STEP Bible Jetty server. The Kotlin frontend polls for server readiness, then loads the local server URL in a tabbed WebView.
+The C JNI stub (`app/src/main/jni/step_jvm_stub.c`) loads `libjvm.so` from the bundled JRE, creates a JVM instance, and starts the STEP Bible Tomcat server. The Kotlin frontend polls for server readiness, then loads the local server URL in a tabbed WebView.
 
 ## Build
 
@@ -93,7 +93,7 @@ The C JNI stub (`app/src/main/jni/step_jvm_stub.c`) loads `libjvm.so` from the b
 ./build.sh build
 ```
 
-This downloads **JDK 21**, **Android SDK**, **JRE 17** (PojavLauncher), the latest **STEP Bible .deb**, extracts everything, compiles the Java bootstrap, and produces a debug APK at `app/build/outputs/apk/debug/`.
+This downloads/verifies **JDK 21** and **Android SDK**, downloads the STEP Bible `.deb` and **JRE 17** (PojavLauncher) matching `appVersionName` in `app/build.gradle.kts`, extracts everything, compiles the Java bootstrap, and produces a debug APK at `app/build/outputs/apk/debug/`.
 
 ### Phased build
 
@@ -135,16 +135,19 @@ Unit tests cover Bible reference parsing (`parseReference`, `extractBibleReferen
 │   │   ├── main/
 │   │   │   ├── java/com/eratverbum/stepbible/
 │   │   │   │   ├── MainActivity.kt          # Tabbed WebView browser UI + server lifecycle
-│   │   │   │   ├── JVMStub.kt              # Native JVM loader binding (JNI)
-│   │   │   │   ├── TarExtractor.kt         # First-launch asset extraction from APK
+│   │   │   │   ├── StepServerService.kt     # Foreground service keeping server process alive
+│   │   │   │   ├── JVMStub.kt               # Native JVM loader binding (JNI)
+│   │   │   │   ├── TarExtractor.kt          # First-launch asset extraction from APK
 │   │   │   │   └── ServerState.kt           # Global server state holder
 │   │   │   ├── jni/
-│   │   │   │   ├── step_jvm_stub.c         # C JNI: loads libjvm, starts Jetty
+│   │   │   │   ├── step_jvm_stub.c          # C JNI: loads libjvm, starts Tomcat
+│   │   │   │   ├── jar_reader.c/.h          # Reads bootstrap classes from JAR
 │   │   │   │   └── CMakeLists.txt
 │   │   │   ├── res/                        # Layouts, themes, drawables, colors
 │   │   │   └── AndroidManifest.xml
 │   │   └── test/                           # Unit tests (JUnit 4)
 │   └── build.gradle.kts
+├── .github/workflows/build-release.yml      # Tag-triggered signed release workflow
 ├── step-bootstrap/                          # Java bootstrap for STEP server
 ├── build.sh                                 # One-click build script
 ├── docs/screenshots/                        # App screenshots
@@ -155,7 +158,7 @@ Unit tests cover Bible reference parsing (`parseReference`, `extractBibleReferen
 
 - **Only ASCII book names** — The `extractBibleReference` regex matches `[A-Z][a-z]+`, so non-ASCII (e.g., "Génesis") and all-lowercase (e.g., "john 3:16") book names are not recognized
 - **Multi-word book names** — Books with internal lowercase words (e.g., "Song of Solomon") may produce inaccurate results from `extractBibleReference`
-- **No server restart** — If the embedded JVM crashes while the app is in the foreground, the app must be restarted (closing the process)
+- **No automatic JVM recovery** — If the embedded JVM dies without a healthy server thread, the app prompts for a restart
 - **Single-architecture build** — Both `arm64-v8a` and `x86_64` JREs are shipped (not armeabi-v7a)
 
 ## Contributing

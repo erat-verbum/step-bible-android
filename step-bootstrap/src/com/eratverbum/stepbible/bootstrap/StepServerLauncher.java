@@ -7,28 +7,68 @@ import java.io.PrintStream;
 import java.io.FileOutputStream;
 import java.io.File;
 import java.nio.file.Files;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 public class StepServerLauncher {
     private static final String DEFAULT_WAR_PATH = "step-web";
     private static final String DEFAULT_PORT = "8989";
 
+    private static PrintStream diag;
+
+    private static String ts() {
+        return new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
+    }
+
+    private static void log(String msg) {
+        if (diag != null) {
+            diag.println("[" + ts() + "] " + msg);
+            diag.flush();
+        }
+    }
+
     public static void main(String[] args) {
         String home = System.getProperty("user.home",
             "/data/data/com.eratverbum.stepbible/files");
         try {
-            PrintStream logOut = new PrintStream(
-                new FileOutputStream(home + "/step_stdout.log", false), true);
-            PrintStream logErr = new PrintStream(
-                new FileOutputStream(home + "/step_stderr.log", false), true);
-            System.setOut(logOut);
-            System.setErr(logErr);
+            String diagPath = home + "/step-jvm-crash.log";
+            try {
+                diag = new PrintStream(new FileOutputStream(diagPath, true), true);
+            } catch (Exception ignored) {}
+            try {
+                System.setOut(new PrintStream(new FileOutputStream(home + "/step-stdout.log", false), true));
+                System.setErr(new PrintStream(new FileOutputStream(home + "/step-stderr.log", false), true));
+            } catch (Exception ignored) {}
+
+            Runtime.getRuntime().addShutdownHook(new Thread() {
+                @Override public void run() {
+                    log("=== JVM SHUTDOWN HOOK FIRED ===");
+                }
+            });
+
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                @Override public void uncaughtException(Thread t, Throwable e) {
+                    if (diag != null) {
+                        log("=== UNCAUGHT EXCEPTION in thread '" + t.getName() + "' ===");
+                        e.printStackTrace(diag);
+                    }
+                }
+            });
+
+            log("=== StepServerLauncher.main() started ===");
+            log("user.home=" + home);
+            log("java.io.tmpdir=" + System.getProperty("java.io.tmpdir"));
 
             String tmpdir = System.getProperty("java.io.tmpdir");
             if (tmpdir != null) {
-                java.nio.file.Files.createDirectories(java.nio.file.Paths.get(tmpdir));
+                new File(tmpdir).mkdirs();
+                log("tmpdir created: " + tmpdir);
             }
 
+            log("Creating STEPTomcatServer...");
             STEPTomcatServer server = new STEPTomcatServer(true);
+            log("STEPTomcatServer created");
 
             java.util.ResourceBundle emptyBundle = new java.util.PropertyResourceBundle(
                 new java.io.StringReader(""));
@@ -40,34 +80,37 @@ public class StepServerLauncher {
                 }
             }
 
+            log("Linking jsword data...");
             linkJswordData(home);
+            log("jsword data linked");
+
+            Runtime rt = Runtime.getRuntime();
+            log("Memory before start(): free=" + (rt.freeMemory()/1024/1024) + "MB total=" + (rt.totalMemory()/1024/1024) + "MB max=" + (rt.maxMemory()/1024/1024) + "MB");
 
             Method start = STEPTomcatServer.class.getDeclaredMethod("start");
             start.setAccessible(true);
+            log("Calling start()...");
+            start.invoke(server);
+            log("Server started successfully!");
 
-            boolean started = false;
-            try {
-                start.invoke(server);
-                started = true;
-            } catch (java.lang.reflect.InvocationTargetException e) {
-                Throwable cause = e.getCause();
-                System.err.println("=== start() threw: " + (cause != null ? cause.getMessage() : "?") + " ===");
-            }
-
-            if (!started) {
-                System.err.println("Starting Tomcat directly as fallback...");
-                startTomcatDirectly();
-            }
-
+            log("Entering await loop...");
             new java.util.concurrent.CountDownLatch(1).await();
 
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (diag != null) {
+                log("=== FATAL EXCEPTION ===");
+                log("type: " + e.getClass().getName());
+                log("message: " + e.getMessage());
+                e.printStackTrace(diag);
+                diag.flush();
+            }
             try {
                 FileOutputStream fos = new FileOutputStream(home + "/step_crash.log");
                 PrintStream ps = new PrintStream(fos, true);
                 e.printStackTrace(ps);
                 ps.close();
             } catch (Exception ignored) {}
+            throw new RuntimeException("STEP server startup failed", e);
         }
     }
 
@@ -79,30 +122,27 @@ public class StepServerLauncher {
             if (!jswordSource.exists()) return;
             jswordHome.mkdirs();
 
-            // modules/ -> step/homes/sword/modules/
             linkDir(new File(jswordHome, "modules"), new File(swordSource, "modules"));
 
-            // mods.d/ - copy conf files from sword data
             File modsDest = new File(jswordHome, "mods.d");
             File modsSource = new File(swordSource, "mods.d");
+            if (Files.exists(modsDest.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursive(modsDest);
+            }
             if (modsSource.exists()) {
                 modsDest.mkdirs();
                 File[] confs = modsSource.listFiles((d, n) -> n.endsWith(".conf"));
                 if (confs != null) {
                     for (File conf : confs) {
                         File dest = new File(modsDest, conf.getName());
-                        if (!dest.exists()) {
-                            Files.copy(conf.toPath(), dest.toPath());
-                        }
+                        Files.copy(conf.toPath(), dest.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     }
                 }
                 System.err.println("Copied mods.d to jsword");
             }
 
-            // lucene/Sword/ -> step/homes/jsword/lucene/Sword/
             linkDir(new File(jswordHome, "lucene/Sword"), new File(jswordSource, "lucene/Sword"));
-
-            // step/ -> step/homes/jsword/step/ (includes entities, ordinal_strongs.dat, etc.)
             linkDir(new File(jswordHome, "step"), new File(jswordSource, "step"));
 
         } catch (Exception e) {
@@ -125,11 +165,19 @@ public class StepServerLauncher {
     }
 
     private static void linkDir(File link, File target) throws Exception {
-        if (!target.exists()) return;
+        if (!target.exists()) {
+            if (Files.exists(link.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursive(link);
+            }
+            return;
+        }
         link.getParentFile().mkdirs();
-        // Remove if exists (JSword may have created it)
-        if (link.exists()) {
+        if (Files.exists(link.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             if (Files.isSymbolicLink(link.toPath())) {
+                try {
+                    java.nio.file.Path current = Files.readSymbolicLink(link.toPath());
+                    if (current.equals(target.toPath().toAbsolutePath())) return;
+                } catch (Exception ignored) {}
                 Files.delete(link.toPath());
             } else {
                 deleteRecursive(link);
@@ -139,6 +187,9 @@ public class StepServerLauncher {
             Files.createSymbolicLink(link.toPath(), target.toPath().toAbsolutePath());
         } catch (Exception e) {
             System.err.println("Symlink failed, copying: " + e.getMessage());
+            if (Files.exists(link.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursive(link);
+            }
             copyRecursive(target, link);
         }
     }
@@ -155,26 +206,5 @@ public class StepServerLauncher {
             }
         }
         f.delete();
-    }
-
-    private static void startTomcatDirectly() throws Exception {
-        String warPath = System.getProperty("step.war.path", DEFAULT_WAR_PATH);
-        int port = Integer.parseInt(System.getProperty("step.war.port", DEFAULT_PORT));
-        String contextPath = System.getProperty("step.war.context", "");
-
-        org.apache.catalina.startup.Tomcat tomcat = new org.apache.catalina.startup.Tomcat();
-        tomcat.setPort(port);
-        tomcat.getHost().setAutoDeploy(false);
-
-        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory(
-            java.nio.file.Paths.get(System.getProperty("java.io.tmpdir")), "tomcat");
-        tomcat.setBaseDir(dir.toString());
-
-        String cp = (contextPath == null || contextPath.isEmpty()) ? "" : contextPath;
-        tomcat.addWebapp(cp, new java.io.File(warPath).getAbsolutePath());
-        tomcat.start();
-
-        System.err.println("Tomcat started directly on port " + port + ", war=" + warPath);
-        tomcat.getServer().await();
     }
 }

@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">STEP Bible</string>
     <string name="server_starting">Starting STEP Bible server...</string>
+    <string name="server_running">STEP Bible is running</string>
     <string name="server_failed">Failed to start STEP Bible</string>
     <string name="extracting_jre">Extracting runtime files...</string>
     <string name="extracting_step">Extracting Bible texts...</string>

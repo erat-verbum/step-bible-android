@@ -7,6 +7,7 @@ cd "$SCRIPT_DIR"
 cleanup() {
     local exit_code=$?
     rm -f "$SCRIPT_DIR/build-cache/downloads/"*.partial 2>/dev/null
+    rm -rf "$SCRIPT_DIR/build-cache/extract-tmp."* "$ASSETS_DIR/step.targz.tmp" 2>/dev/null
     if [[ -n "${EMULATOR_PID:-}" ]] && kill -0 "$EMULATOR_PID" 2>/dev/null; then
         kill "$EMULATOR_PID" 2>/dev/null || true
     fi
@@ -47,29 +48,79 @@ clean() {
     rm -f "$SCRIPT_DIR/.extracted" "$SCRIPT_DIR/.build-vars"
 }
 
+app_step_version() {
+    local version
+    version=$(grep -oP 'val appVersionName = "\K[^"]+' "$SCRIPT_DIR/app/build.gradle.kts" 2>/dev/null || true)
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "Could not read appVersionName from app/build.gradle.kts"
+    version="${version%.*}"
+    printf '%s' "${version//./_}"
+}
+
+build_var() {
+    local key="$1"
+    [[ -f "$SCRIPT_DIR/.build-vars" ]] || return 0
+    grep -m1 -E "^${key}=" "$SCRIPT_DIR/.build-vars" 2>/dev/null | cut -d= -f2- || true
+}
+
 detect_step_version() {
+    local deb_name app_version
+    app_version=$(app_step_version)
     if [[ -n "$STEP_DEB_URL" ]]; then
-        STEP_DEB="$DOWNLOADS_DIR/$(basename "$STEP_DEB_URL")"
-        return
+        deb_name=$(basename "$STEP_DEB_URL")
+        [[ "$deb_name" =~ ^stepbible_[0-9]+_[0-9]+_[0-9]+\.deb$ ]] || die "Invalid STEP package name: $deb_name"
+        STEP_VERSION="${deb_name#stepbible_}"
+        STEP_VERSION="${STEP_VERSION%.deb}"
+        [[ "$STEP_VERSION" == "$app_version" ]] || die "Requested STEP version ${STEP_VERSION//_/.} does not match appVersionName ${app_version//_/.}"
+        STEP_DEB="$DOWNLOADS_DIR/$deb_name"
+    else
+        deb_name="stepbible_${app_version}.deb"
+        STEP_VERSION="$app_version"
+        STEP_DEB_URL="https://dev.stepbible.org/downloads/$deb_name"
+        STEP_DEB="$DOWNLOADS_DIR/$deb_name"
+        info "Using pinned STEP version: ${STEP_VERSION//_/.}"
     fi
-    info "Detecting latest STEP version from dev.stepbible.org..."
-    local page
-    page=$(curl -sL "https://dev.stepbible.org/downloads/")
-    local latest
-    latest=$(echo "$page" | grep -oP 'stepbible_\d+_\d+_\d+\.deb' | sort -t_ -k2 -V | tail -1)
-    [[ -z "$latest" ]] && die "Could not detect STEP version"
-    [[ ! "$latest" =~ ^stepbible_[0-9]+_[0-9]+_[0-9]+\.deb$ ]] && die "Invalid STEP version format: $latest"
-    STEP_DEB_URL="https://dev.stepbible.org/downloads/$latest"
-    STEP_DEB="$DOWNLOADS_DIR/$latest"
-    info "Latest STEP: $latest"
+}
+
+extraction_stamp() {
+    local recipe
+    recipe=$({
+        cat "$SCRIPT_DIR/build.sh"
+        printf '%s\n' "$POJAV_JRE_RELEASE" "$JRE_VERSION"
+        find "$SCRIPT_DIR/step-bootstrap" -type f -name '*.java' -print0 | sort -z | xargs -0 -r cat
+    } | sha256sum | cut -d' ' -f1)
+    printf '%s:%s' "$STEP_VERSION" "$recipe"
+}
+
+ensure_step_vars() {
+    local app_version desired stored_version stored_deb
+    app_version=$(app_step_version)
+    if [[ -n "$STEP_DEB_URL" ]]; then
+        local deb_name
+        deb_name=$(basename "$STEP_DEB_URL")
+        [[ "$deb_name" =~ ^stepbible_[0-9]+_[0-9]+_[0-9]+\.deb$ ]] || die "Invalid STEP_DEB_URL package name: $deb_name"
+        desired="${deb_name#stepbible_}"
+        desired="${desired%.deb}"
+        [[ "$desired" == "$app_version" ]] || die "Requested STEP version ${desired//_/.} does not match appVersionName ${app_version//_/.}"
+    else
+        desired="$app_version"
+    fi
+    stored_version=$(build_var STEP_VERSION)
+    stored_deb=$(build_var STEP_DEB)
+    if [[ -z "$stored_version" || "$stored_version" != "$desired" || -z "$stored_deb" || ! -f "$stored_deb" ]]; then
+        phase_download
+    fi
+    STEP_DEB=$(build_var STEP_DEB)
+    STEP_VERSION=$(build_var STEP_VERSION)
+    [[ -n "$STEP_DEB" && -n "$STEP_VERSION" ]] || die "Missing STEP build vars after download"
 }
 
 download() {
     local url="$1" dest="$2"
-    if [[ -f "$dest" ]]; then
+    if [[ -s "$dest" ]]; then
         info "Already downloaded: $(basename "$dest")"
         return
     fi
+    rm -f "$dest"
     mkdir -p "$(dirname "$dest")"
     info "Downloading $(basename "$dest")..."
     curl -fSL --proto =https --tlsv1.2 "$url" -o "$dest.partial" || die "Download failed: $url"
@@ -80,8 +131,9 @@ extract_deb() {
     local deb="$1" target="$2"
     info "Extracting $(basename "$deb")..."
     mkdir -p "$target"
-    local tmpDir
-    tmpDir=$(mktemp -d)
+    local tmpDir="$CACHE_DIR/extract-tmp.$$"
+    rm -rf "$tmpDir"
+    mkdir -p "$tmpDir"
     (
         cd "$tmpDir"
         ar x "$deb"
@@ -99,6 +151,7 @@ extract_deb() {
         fi
         cp -a ./* "$target/"
     )
+    rm -f "$target"/data.tar.* "$target"/control.tar.* "$target"/debian-binary
     rm -rf "$tmpDir"
 }
 
@@ -157,10 +210,12 @@ setup_android_sdk() {
     [[ -z "$sdkmanager" ]] && die "sdkmanager not found after extraction"
 
     chmod +x "$sdkmanager"
+    set +e
     echo "y" | "$sdkmanager" --sdk_root="$sdk_dir" \
         "platforms;android-34" "build-tools;34.0.0" "platform-tools" \
-        "ndk;27.0.12077973" | grep -v "^\[=\|Warning:" || true
-    local _sdk_exit=${PIPESTATUS[0]}
+        "ndk;27.0.12077973" | grep -v "^\[=\|Warning:"
+    local _sdk_exit=${PIPESTATUS[1]}
+    set -e
     [[ $_sdk_exit -ne 0 ]] && die "sdkmanager installation failed (exit $_sdk_exit)"
 
     echo "sdk.dir=$sdk_dir" > "$SCRIPT_DIR/local.properties"
@@ -193,24 +248,31 @@ phase_download() {
     download "$STEP_DEB_URL" "$STEP_DEB"
 
     for arch in "${JRE_ARCHS[@]}"; do
-        download "${JRE_URLS[$arch]}" "$DOWNLOADS_DIR/jre17-${arch}.tar.xz"
+        download "${JRE_URLS[$arch]}" "$DOWNLOADS_DIR/jre17-${arch}-${POJAV_JRE_RELEASE}.tar.xz"
     done
 
-    printf 'STEP_DEB=%q\n' "$STEP_DEB" > "$SCRIPT_DIR/.build-vars"
-    printf 'STEP_VERSION=%q\n' "$(echo "$STEP_DEB" | grep -oP '\d+_\d+_\d+' | head -1)" >> "$SCRIPT_DIR/.build-vars"
+    printf 'STEP_DEB=%s\n' "$STEP_DEB" > "$SCRIPT_DIR/.build-vars"
+    printf 'STEP_VERSION=%s\n' "$STEP_VERSION" >> "$SCRIPT_DIR/.build-vars"
     info "Download complete"
 }
 
 phase_extract() {
     info "=== Phase: Extract ==="
-    [[ -f "$SCRIPT_DIR/.build-vars" ]] || phase_download
-    source "$SCRIPT_DIR/.build-vars"
+    ensure_step_vars
 
+    local step_version_dotted="${STEP_VERSION//_/.}"
+    rm -f "$SCRIPT_DIR/.extracted"
     rm -rf "$ASSETS_DIR/jre" "$ASSETS_DIR/step"
+    rm -f "$ASSETS_DIR/step.tar" "$ASSETS_DIR/step.tar.gz" "$ASSETS_DIR/step.targz"
 
-    # --- Extract STEP ---
-    if [[ ! -d "$STEP_EXTRACT_DIR" ]]; then
+    # --- Extract STEP (invalidate cached tree if it belongs to another version) ---
+    local step_version_marker="$STEP_EXTRACT_DIR/.step-version"
+    if [[ ! -f "$step_version_marker" ]] || [[ "$(cat "$step_version_marker" 2>/dev/null || true)" != "$STEP_VERSION" ]]; then
+        rm -rf "$STEP_EXTRACT_DIR"
         extract_deb "$STEP_DEB" "$STEP_EXTRACT_DIR"
+        printf '%s\n' "$STEP_VERSION" > "$step_version_marker"
+    else
+        info "Using cached STEP extraction ($step_version_dotted)"
     fi
 
     info "Copying STEP files..."
@@ -220,6 +282,8 @@ phase_extract() {
     [[ -z "$step_root" ]] && die "Could not find STEP server JAR in extracted package"
     step_root="$(dirname "$step_root")"
     info "STEP root: $step_root"
+    local step_core_jar="$step_root/step-web/WEB-INF/lib/step-core-${step_version_dotted}.jar"
+    [[ -f "$step_core_jar" ]] || die "Extracted STEP package does not contain step-core-${step_version_dotted}.jar"
 
     cp -a "$step_root"/* "$ASSETS_DIR/step/"
     rm -rf "$ASSETS_DIR/step/jre" "$ASSETS_DIR/step/.install4j" \
@@ -228,22 +292,16 @@ phase_extract() {
 
     # --- Apply STEP config patches (matches Docker deployment) ---
     local web_props="$ASSETS_DIR/step/step-web/WEB-INF/classes/step.web.properties"
-    if [[ -f "$web_props" ]]; then
+    [[ -f "$web_props" ]] || die "Missing step.web.properties in STEP package"
+    if grep -q '^app\.desktop=false$' "$web_props"; then
         sed -i 's/^app\.desktop=false$/app.desktop=true/' "$web_props"
-        info "Patched app.desktop=true"
     fi
+    grep -q '^app\.desktop=true$' "$web_props" || die "Failed to set app.desktop=true in step.web.properties"
+    info "Patched app.desktop=true"
     local web_xml="$ASSETS_DIR/step/step-web/WEB-INF/web.xml"
-    if [[ -f "$web_xml" ]]; then
-                python3 -c "
-import re, sys
-with open(sys.argv[1]) as f: t = f.read()
-t = re.sub(r'<filter>\s*<filter-name>Remote Address Filter.*?</filter>\s*', '', t, flags=re.DOTALL)
-t = re.sub(r'<filter-mapping>\s*<filter-name>Remote Address Filter.*?</filter-mapping>\s*', '', t, flags=re.DOTALL)
-with open(sys.argv[1], 'w') as f: f.write(t)
-" "$web_xml"
-                sed -i '/<!-- .*stand-alone version of STEP/,/standalone-install/d' "$web_xml"
-                info "Removed Remote Address Filter from web.xml"
-    fi
+    [[ -f "$web_xml" ]] || die "Missing web.xml in STEP package"
+    grep -q 'Remote Address Filter' "$web_xml" || die "Remote Address Filter missing from web.xml; refusing to expose server on all interfaces"
+    info "Kept Remote Address Filter in web.xml (localhost-only access)"
 
     # --- Compile StepServerLauncher bootstrap JAR + missing class stubs ---
     local jdk_home
@@ -254,8 +312,7 @@ with open(sys.argv[1], 'w') as f: f.write(t)
         fi
     fi
     if [[ -z "$jdk_home" ]]; then
-        info "JDK 21 not found, skipping bootstrap compilation"
-        info "Run './build.sh setup' first or use './build.sh build'"
+        die "JDK 21 not found (run './build.sh setup' first); cannot compile StepServerLauncher"
     else
         local boot_dir="$SCRIPT_DIR/build-cache/step-bootstrap"
         rm -rf "$boot_dir" && mkdir -p "$boot_dir"
@@ -277,13 +334,19 @@ with open(sys.argv[1], 'w') as f: f.write(t)
     for arch in "${JRE_ARCHS[@]}"; do
         local abi_var="JRE_ABI_MAP_${arch}"
         local abi="${!abi_var}"
-        local jre_tar="$DOWNLOADS_DIR/jre17-${arch}.tar.xz"
+        local jre_tar="$DOWNLOADS_DIR/jre17-${arch}-${POJAV_JRE_RELEASE}.tar.xz"
+        [[ -f "$jre_tar" ]] || download "${JRE_URLS[$arch]}" "$jre_tar"
         local extract_dir="$JRE_EXTRACT_DIR/$arch"
+        local jre_marker="$extract_dir/.jre-version"
+        local jre_id="${POJAV_JRE_RELEASE}-${JRE_VERSION}"
 
-        if [[ ! -d "$extract_dir" ]]; then
-            info "Extracting jre17-${arch}.tar.xz..."
-            mkdir -p "$extract_dir"
-            tar xf "$jre_tar" -C "$extract_dir"
+        if [[ ! -f "$jre_marker" ]] || [[ "$(cat "$jre_marker" 2>/dev/null || true)" != "$jre_id" ]]; then
+            info "Extracting $(basename "$jre_tar")..."
+            rm -rf "$extract_dir" "$extract_dir.tmp"
+            mkdir -p "$extract_dir.tmp"
+            tar xf "$jre_tar" -C "$extract_dir.tmp"
+            mv "$extract_dir.tmp" "$extract_dir"
+            printf '%s\n' "$jre_id" > "$jre_marker"
         fi
 
         local jre_source
@@ -304,12 +367,17 @@ with open(sys.argv[1], 'w') as f: f.write(t)
     # --- Archive STEP data into single tar for fast first-launch extraction ---
     info "Archiving STEP data into step.targz..."
     cd "$ASSETS_DIR"
-    if tar --format=gnu -czf "step.targz" step/ 2>/dev/null; then
+    local targz_tmp="step.targz.tmp"
+    rm -f "$targz_tmp" "step.targz"
+    if tar --format=gnu -czf "$targz_tmp" step/ && [[ -s "$targz_tmp" ]]; then
+        mv "$targz_tmp" "step.targz"
         rm -rf step/
         rm -f step.tar
         info "step.targz: $(du -h step.targz | cut -f1)"
     else
-        info "Warning: failed to create tar, keeping individual files"
+        rm -f "$targz_tmp"
+        cd "$SCRIPT_DIR"
+        die "Failed to create assets/step.targz"
     fi
     cd "$SCRIPT_DIR"
 
@@ -318,8 +386,8 @@ with open(sys.argv[1], 'w') as f: f.write(t)
         info "  JRE $(basename "$d"): $(du -sh "$d" | cut -f1)"
     done
 
-    echo "Extraction complete" > "$SCRIPT_DIR/.extracted"
-    info "Extraction complete"
+    printf '%s\n' "$(extraction_stamp)" > "$SCRIPT_DIR/.extracted"
+    info "Extraction complete ($step_version_dotted)"
 }
 
 phase_build() {
@@ -328,7 +396,13 @@ phase_build() {
     setup_jdk
     setup_android_sdk
     setup_gradle
-    [[ ! -f "$SCRIPT_DIR/.extracted" ]] && phase_extract
+    ensure_step_vars
+    local expected_stamp extracted_stamp
+    expected_stamp=$(extraction_stamp)
+    extracted_stamp=$(cat "$SCRIPT_DIR/.extracted" 2>/dev/null || true)
+    if [[ ! -s "$ASSETS_DIR/step.targz" || ! -d "$ASSETS_DIR/jre/arm64-v8a" || ! -d "$ASSETS_DIR/jre/x86_64" || "$extracted_stamp" != "$expected_stamp" ]]; then
+        phase_extract
+    fi
 
     export ANDROID_HOME="${ANDROID_HOME:-$SDK_DIR}"
     echo "sdk.dir=$ANDROID_HOME" > "$SCRIPT_DIR/local.properties"
@@ -526,12 +600,14 @@ usage() {
     echo "Usage: $0 [command]"
     echo ""
     echo "Commands:"
-    echo "  download    Download STEP .deb and JRE .debs (all 4 archs)"
-    echo "  extract     Extract debs and prepare assets"
-    echo "  build       Build debug APK (default)"
-    echo "  build release Build release APK (signed)"
+    echo "  download    Download STEP .deb and JRE tarballs (arm64-v8a, x86_64)"
+    echo "  extract     Extract STEP/JRE assets and apply patches"
+    echo "  build       Build debug APK (default); 'build release' builds release"
     echo "  setup       Install JDK 21, Android SDK, Gradle"
     echo "  system-image Download Android 34 x86_64 system image for emulator"
+    echo "  run         Start emulator, install APK, and launch the app"
+    echo "  stop        Stop the emulator"
+    echo "  log         Tail STEP logcat output"
     echo "  clean       Remove all downloaded and extracted files"
     echo "  all         Run all phases (default)"
     exit 0

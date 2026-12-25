@@ -52,7 +52,7 @@ object TarExtractor {
             var offset = 0
             while (offset < TAR_BLOCK_SIZE) {
                 val read = raw.read(header, offset, TAR_BLOCK_SIZE - offset)
-                if (read < 0) return
+                if (read < 0) throw IOException("Unexpected EOF in tar header")
                 offset += read
             }
 
@@ -84,8 +84,11 @@ object TarExtractor {
                 throw IOException("Invalid tar entry path: $cleanName")
             val dest = File(destDir, cleanName)
 
-            if (type == '5' || type == '\u0000' && cleanName.endsWith("/")) {
+            if (type == '5' || (type == '\u0000' && cleanName.endsWith("/"))) {
                 dest.mkdirs()
+                if (size > 0) skipBytes(raw, size, buf)
+            } else if (type == '1' || type == '2') {
+                skipBytes(raw, size, buf)
             } else {
                 dest.parentFile?.mkdirs()
                 var remaining = size
@@ -101,6 +104,15 @@ object TarExtractor {
             }
 
             skipPadding(raw, size, buf)
+        }
+    }
+
+    private fun skipBytes(raw: InputStream, size: Long, buf: ByteArray) {
+        var remaining = size
+        while (remaining > 0) {
+            val read = raw.read(buf, 0, minOf(remaining, buf.size.toLong()).toInt())
+            if (read < 0) throw IOException("Unexpected EOF in tar entry data")
+            remaining -= read
         }
     }
 
