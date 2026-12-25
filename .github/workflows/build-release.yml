@@ -77,6 +77,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
+          make_latest: true
           name: STEP Bible ${{ steps.tag.outputs.deb_version }} (Release ${{ steps.tag.outputs.android_patch }})
           body: |
             Android release for STEP Bible ${{ steps.tag.outputs.deb_version }}

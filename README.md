@@ -34,7 +34,7 @@ Native Android wrapper for [STEP Bible](https://www.stepbible.org/) — embeds t
 - **Android 8.0+** (API 26, minSdk) — Android 14 (API 34, targetSdk)
 - **~1 GB** free storage for the APK, bundled JRE, and STEP Bible data (extracted on first launch)
 - **Internet** is only needed for external links; STEP Bible data is bundled in the APK and extracted on first launch
-- **Permissions:** `INTERNET` (local server communication), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` (keep the local server alive while running)
+- **Permissions:** `INTERNET` (local server communication), `ACCESS_NETWORK_STATE` (fail fast on external requests when offline), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` (keep the local server alive while running)
 
 ## Features
 
@@ -158,7 +158,7 @@ Unit tests cover Bible reference parsing (`parseReference`, `extractBibleReferen
 
 - **Only ASCII book names** — The `extractBibleReference` regex matches `[A-Z][a-z]+`, so non-ASCII (e.g., "Génesis") and all-lowercase (e.g., "john 3:16") book names are not recognized
 - **Multi-word book names** — Books with internal lowercase words (e.g., "Song of Solomon") may produce inaccurate results from `extractBibleReference`
-- **No automatic JVM recovery** — If the embedded JVM dies without a healthy server thread, the app prompts for a restart
+- **No automatic JVM recovery** — If the embedded JVM has already been created and then dies, the app prompts for a restart; if the server is simply down when returning to the app, it restarts automatically
 - **Single-architecture build** — Both `arm64-v8a` and `x86_64` JREs are shipped (not armeabi-v7a)
 
 ## Contributing

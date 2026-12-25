@@ -10,6 +10,8 @@ import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import androidx.core.content.ContextCompat
 import android.graphics.Canvas
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -43,6 +45,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -68,6 +71,12 @@ class MainActivity : AppCompatActivity() {
     private var currentIndex = -1
     private var closingTab = false
     private var serverFailed = false
+    @Volatile private var serverReady = false
+    @Volatile private var pendingServerRestart = false
+    @Volatile private var isForeground = false
+    private var wasPaused = false
+    private var resumeCheckThread: Thread? = null
+    @Volatile private var resumeCheckToken = 0
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingShareUrl: String? = null
     private var pendingRestoreData: List<Pair<String, String>>? = null
@@ -147,10 +156,11 @@ class MainActivity : AppCompatActivity() {
         }
         ServerState.jvmStarted = false
         serverFailed = false
+        serverReady = false
         retryButton.visibility = View.GONE
         loadingSpinner.visibility = View.VISIBLE
         loadingSpinner.progress = 0
-        loadingText.text = getString(R.string.server_starting)
+        loadingText.text = getString(if (isRestarting) R.string.server_restarting else R.string.server_starting)
 
         ServerState.port = serverPort
 
@@ -256,26 +266,44 @@ class MainActivity : AppCompatActivity() {
 
     private fun onServerUnresponsive() {
         stopHealthCheck()
+        serverReady = false
         if (isFinishing || isDestroyed) return
-        if (serverThread?.isAlive == false) {
-            isRestarting = true
-            toolbar.visibility = View.GONE
-            tabBar.visibility = View.GONE
-            loadingSpinner.visibility = View.VISIBLE
-            loadingText.text = getString(R.string.server_restarting)
-            loadingText.visibility = View.VISIBLE
-            startServer()
-        } else {
-            AlertDialog.Builder(this)
-                .setMessage(R.string.server_unresponsive)
-                .setCancelable(false)
-                .setPositiveButton(R.string.restart_app) { _, _ ->
-                    val intent = packageManager.getLaunchIntentForPackage(packageName)
-                    finish()
-                    startActivity(intent)
-                }
-                .show()
+        if (!isForeground) {
+            pendingServerRestart = true
+            return
         }
+        if (serverThread?.isAlive == false) {
+            startServerAutomatically()
+        } else {
+            showUnresponsiveDialog()
+        }
+    }
+
+    private fun showUnresponsiveDialog() {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setMessage(R.string.server_unresponsive)
+            .setCancelable(false)
+            .setPositiveButton(R.string.restart_app) { _, _ ->
+                val intent = packageManager.getLaunchIntentForPackage(packageName)
+                finish()
+                startActivity(intent)
+            }
+            .show()
+    }
+
+    private fun startServerAutomatically() {
+        if (isFinishing || isDestroyed) return
+        pendingServerRestart = false
+        isRestarting = true
+        retryButton.visibility = View.GONE
+        toolbar.visibility = View.GONE
+        tabBar.visibility = View.GONE
+        loadingSpinner.visibility = View.VISIBLE
+        loadingText.visibility = View.VISIBLE
+        loadingText.text = getString(R.string.server_restarting)
+        updateServerNotification(getString(R.string.server_starting))
+        startServer()
     }
 
     private fun updateServerNotification(text: String) {
@@ -284,6 +312,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun onServerReady() {
         if (isFinishing || isDestroyed) return
+        serverReady = true
+        pendingServerRestart = false
+        serverFailed = false
         updateServerNotification(getString(R.string.server_running))
         loadingSpinner.visibility = View.GONE
         loadingText.visibility = View.GONE
@@ -292,11 +323,13 @@ class MainActivity : AppCompatActivity() {
         tabBar.visibility = View.VISIBLE
         when {
             pendingShareUrl != null -> {
+                isRestarting = false
                 createTab(rebuildUrl(pendingShareUrl!!), fromShare = true)
                 pendingShareUrl = null
                 pendingRestoreData = null
             }
             pendingRestoreData != null -> {
+                isRestarting = false
                 restoreSavedTabs(pendingRestoreData!!, pendingRestoreIndex)
                 pendingRestoreData = null
             }
@@ -316,6 +349,7 @@ class MainActivity : AppCompatActivity() {
     private fun onServerFailed() {
         if (isFinishing || isDestroyed) return
         stopHealthCheck()
+        serverReady = false
         serverFailed = true
         updateServerNotification(getString(R.string.server_failed))
         loadingSpinner.visibility = View.GONE
@@ -655,7 +689,17 @@ class MainActivity : AppCompatActivity() {
         }
         wv.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                return null
+                val uri = request?.url ?: return null
+                if (!shouldBlockExternalRequest(uri.scheme, uri.host, isOffline())) return null
+                Log.d(TAG, "Blocked external request while offline: $uri")
+                return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    503,
+                    "Offline",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0))
+                )
             }
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 if (request?.isForMainFrame != true) return false
@@ -702,6 +746,16 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
         }
         return wv
+    }
+
+    private fun isOffline(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val network = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(network) ?: return true
+        return !hasUsableInternet(
+            hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        )
     }
 
     private fun updateNavButtons() {
@@ -1036,7 +1090,80 @@ class MainActivity : AppCompatActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    override fun onResume() {
+        super.onResume()
+        isForeground = true
+        if (wasPaused) {
+            wasPaused = false
+            checkServerOnReturn()
+        }
+    }
+
+    private fun checkServerOnReturn() {
+        if (isFinishing || isDestroyed) return
+        val serverStarting = !serverFailed && !pendingServerRestart &&
+            serverThread?.isAlive == true && !serverReady
+        if (serverStarting) return
+        val token = ++resumeCheckToken
+        resumeCheckThread?.interrupt()
+        resumeCheckThread = Thread {
+            var conn: HttpURLConnection? = null
+            val healthy = try {
+                val url = URL("http://127.0.0.1:${ServerState.port}/")
+                conn = url.openConnection() as HttpURLConnection
+                conn.connectTimeout = 2000
+                conn.readTimeout = 2000
+                conn.connect()
+                conn.responseCode == 200
+            } catch (_: Exception) {
+                false
+            } finally {
+                conn?.disconnect()
+            }
+            runOnUiThread {
+                if (token != resumeCheckToken || !isForeground || isFinishing || isDestroyed) return@runOnUiThread
+                if (healthy) {
+                    onServerHealthyAfterReturn()
+                } else {
+                    onServerUnavailableAfterReturn()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun onServerHealthyAfterReturn() {
+        pendingServerRestart = false
+        serverFailed = false
+        if (tabs.isEmpty()) {
+            isRestarting = false
+            onServerReady()
+            return
+        }
+        serverReady = true
+        retryButton.visibility = View.GONE
+        toolbar.visibility = View.VISIBLE
+        tabBar.visibility = View.VISIBLE
+        loadingSpinner.visibility = View.GONE
+        loadingText.visibility = View.GONE
+        updateServerNotification(getString(R.string.server_running))
+        startHealthCheck()
+    }
+
+    private fun onServerUnavailableAfterReturn() {
+        serverReady = false
+        if (restartRequired || ServerState.jvmStarted || serverThread?.isAlive == true) {
+            showUnresponsiveDialog()
+            return
+        }
+        startServerAutomatically()
+    }
+
     override fun onPause() {
+        wasPaused = true
+        isForeground = false
+        resumeCheckToken++
+        resumeCheckThread?.interrupt()
+        resumeCheckThread = null
         super.onPause()
         saveTabState()
     }
@@ -1062,6 +1189,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopHealthCheck()
+        resumeCheckToken++
+        resumeCheckThread?.interrupt()
+        resumeCheckThread = null
         serverThread?.interrupt()
         serverThread = null
         serverPollThread?.interrupt()
@@ -1218,6 +1348,24 @@ internal fun rebuildUrl(saved: String, port: Int = ServerState.port): String {
             .replace(Regex("http://localhost:\\d+"), "http://localhost:$port")
     }
     return "http://127.0.0.1:$port$saved"
+}
+
+internal fun hasUsableInternet(hasInternet: Boolean, isValidated: Boolean): Boolean =
+    hasInternet && isValidated
+
+internal fun isLocalServerHost(host: String?): Boolean {
+    val normalized = host?.lowercase()
+    return normalized == "127.0.0.1" ||
+        normalized == "localhost" ||
+        normalized == "::1" ||
+        normalized == "[::1]"
+}
+
+internal fun shouldBlockExternalRequest(scheme: String?, host: String?, offline: Boolean): Boolean {
+    val normalizedScheme = scheme?.lowercase()
+    if (normalizedScheme != "http" && normalizedScheme != "https") return false
+    if (isLocalServerHost(host)) return false
+    return offline
 }
 
 object ServerState {
